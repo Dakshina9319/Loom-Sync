@@ -47,7 +47,12 @@
   <p id="status" role="status">Not connected. Use Chrome on a phone or PC with Bluetooth on.</p>
 
   <div class="tally">
-    <div><b id="nPicks">0</b><span>picks counted</span></div>
+    <div><b id="live">-</b><span>picks on loom now (live)</span></div>
+    <div><b id="hit">-</b><span>last hit, cm</span></div>
+  </div>
+
+  <div class="tally">
+    <div><b id="nPicks">0</b><span>picks in saved log</span></div>
     <div><b id="nRej">0</b><span>hits ignored</span></div>
     <div><b id="nDeg">0</b><span>roller degrees</span></div>
     <div><b id="nRows">0</b><span>rows in log</span></div>
@@ -70,7 +75,7 @@ const COUNTS_PER_REV = 40;
 const enc = new TextEncoder(), dec = new TextDecoder();
 const $ = id => document.getElementById(id);
 
-let rx, buf = '', waiting = null, busy = false;
+let autoTimer, rx, buf = '', waiting = null, busy = false;
 let db = {};
 try { db = JSON.parse(localStorage.getItem('loomlog') || '{}'); } catch (e) { db = {}; }
 const save = () => { try { localStorage.setItem('loomlog', JSON.stringify(db)); } catch (e) {} };
@@ -78,6 +83,9 @@ const save = () => { try { localStorage.setItem('loomlog', JSON.stringify(db)); 
 function say(msg, err) { const s = $('status'); s.textContent = msg; s.className = err ? 'err' : ''; }
 
 function onLine(l) {
+  if (l.startsWith('P,')) $('live').textContent = l.split(',')[1];
+  if (l.startsWith('H,')) $('hit').textContent = l.split(',')[1];
+  if (l.startsWith('STAT')) { const m = l.match(/picks=(\d+)/); if (m) $('live').textContent = m[1]; }
   if (!waiting) return;
   if (l.startsWith('R,')) waiting.rows.push(l);
   if (l.startsWith(waiting.end)) { const w = waiting; waiting = null; clearTimeout(w.timer); w.done({ end: l, rows: w.rows }); }
@@ -92,6 +100,11 @@ function cmd(text, end) {
 
 async function connect() {
   const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+  dev.ongattserverdisconnected = () => {
+    clearInterval(autoTimer); $('again').disabled = true;
+    say('Disconnected. Tap Connect and sync.', true);
+  };
+  buf = '';
   const srv = await dev.gatt.connect();
   const svc = await srv.getPrimaryService(SVC);
   rx = await svc.getCharacteristic(RXU);
@@ -173,6 +186,10 @@ async function run() {
     $('again').disabled = false;
     $('again').onclick = async () => { if (busy) return; busy = true; try { await sync(name); } catch (e) { say(e.message, true); } busy = false; };
     await sync(name);
+    await cmd('STAT', 'STAT');
+    say('Live. Keep this page open.');
+    clearInterval(autoTimer);
+    autoTimer = setInterval(() => $('again').onclick(), 65000);
   } catch (e) { say(e.message || 'Could not connect.', true); }
   busy = false;
 }

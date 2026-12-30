@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Loom log sync</title>
+<style>
+  :root{
+    --paper:#ece8df; --ink:#1d2320; --line:#c9c3b4; --accent:#1f5c4a; --warn:#a4452c; --muted:#6d726b; --card:#f6f3ec;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --paper:#161a18; --ink:#e6e3da; --line:#33392f; --accent:#6fc4a3; --warn:#e08a6d; --muted:#8b9188; --card:#1d221f; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 "Iowan Old Style","Palatino Linotype",Georgia,serif}
+  main{max-width:860px;margin:0 auto;padding:24px 16px 64px}
+  h1{font-size:2rem;margin:0 0 4px;letter-spacing:-.01em}
+  .sub{color:var(--muted);margin:0 0 20px}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+  button{font:inherit;padding:9px 16px;border:1px solid var(--ink);background:var(--card);color:var(--ink);border-radius:3px;cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:var(--paper)}
+  button:disabled{opacity:.45;cursor:default}
+  button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+  #status{min-height:1.5em;margin:0 0 20px;color:var(--muted)}
+  #status.err{color:var(--warn)}
+  .tally{display:flex;flex-wrap:wrap;gap:32px;padding:16px 0;border-top:2px solid var(--ink);border-bottom:1px solid var(--line);margin-bottom:20px}
+  .tally b{display:block;font-size:2.4rem;line-height:1;font-variant-numeric:tabular-nums}
+  .tally span{color:var(--muted);font-size:.9rem}
+  .scroll{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:.95rem}
+  th{text-align:left;font-weight:600;border-bottom:2px solid var(--ink);padding:6px 10px 6px 0}
+  td{border-bottom:1px solid var(--line);padding:7px 10px 7px 0;vertical-align:top;font-variant-numeric:tabular-nums}
+  td.t{white-space:nowrap;color:var(--muted)}
+  .empty{padding:28px 0;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Loom log</h1>
+  <p class="sub">Pull the raw rows from the loom over Bluetooth and keep them as a readable log.</p>
+  <div class="bar">
+    <button class="primary" id="go">Connect and sync</button>
+    <button id="again" disabled>Sync again</button>
+    <button id="csv">Download CSV</button>
+    <button id="clear">Clear this log</button>
+  </div>
+  <p id="status" role="status">Not connected. Use Chrome on a phone or PC with Bluetooth on.</p>
+
+  <div class="tally">
+    <div><b id="nPicks">0</b><span>picks counted</span></div>
+    <div><b id="nRej">0</b><span>hits ignored</span></div>
+    <div><b id="nDeg">0</b><span>roller degrees</span></div>
+    <div><b id="nRows">0</b><span>rows in log</span></div>
+  </div>
+
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Time</th><th>What happened</th><th>Row</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p class="empty" id="empty">No rows yet. Connect to the loom to fill the log.</p>
+  </div>
+</main>
+
+<script>
+const SVC = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+const RXU = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+const TXU = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const COUNTS_PER_REV = 40;
+const enc = new TextEncoder(), dec = new TextDecoder();
+const $ = id => document.getElementById(id);
+
+let rx, buf = '', waiting = null, busy = false;
+let db = {};
+try { db = JSON.parse(localStorage.getItem('loomlog') || '{}'); } catch (e) { db = {}; }
+const save = () => { try { localStorage.setItem('loomlog', JSON.stringify(db)); } catch (e) {} };
+
+function say(msg, err) { const s = $('status'); s.textContent = msg; s.className = err ? 'err' : ''; }
+
+function onLine(l) {
+  if (!waiting) return;
+  if (l.startsWith('R,')) waiting.rows.push(l);
+  if (l.startsWith(waiting.end)) { const w = waiting; waiting = null; clearTimeout(w.timer); w.done({ end: l, rows: w.rows }); }
+}
+
+function cmd(text, end) {
+  return new Promise(done => {
+    waiting = { end, rows: [], done, timer: setTimeout(() => { waiting = null; done({ end: '', rows: [] }); }, 8000) };
+    rx.writeValue(enc.encode(text));
+  });
+}
+
+async function connect() {
+  const dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+  const srv = await dev.gatt.connect();
+  const svc = await srv.getPrimaryService(SVC);
+  rx = await svc.getCharacteristic(RXU);
+  const tx = await svc.getCharacteristic(TXU);
+  await tx.startNotifications();
+  tx.addEventListener('characteristicvaluechanged', e => {
+    buf += dec.decode(e.target.value);
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, i).trim()); buf = buf.slice(i + 1); }
+  });
+  return dev.name || 'loom';
+}
+
+async function sync(name) {
+  say('Setting the clock on the loom...');
+  const nowEp = Math.floor(Date.now() / 1000);
+  const t = await cmd('TIME ' + nowEp, 'TIME OK');
+  if (!t.end) throw new Error('The loom did not answer. Move closer and try again.');
+  const p = t.end.split(',');
+  const curBoot = +p[1], upNow = +p[2];
+  let got = 0;
+  for (let round = 0; round < 200; round++) {
+    const r = await cmd('SYNC', 'END');
+    if (!r.rows.length) break;
+    let max = 0;
+    for (const l of r.rows) {
+      const f = l.split(',');
+      const rec = { seq: +f[1], epoch: +f[2], boot: +f[3], up: +f[4], type: +f[5], v1: +f[6], v2: +f[7], est: false };
+      if (!rec.epoch && rec.boot === curBoot) { rec.epoch = nowEp - (upNow - rec.up); rec.est = true; }
+      db[name + ':' + rec.seq] = rec;
+      got++;
+      if (rec.seq > max) max = rec.seq;
+    }
+    save();
+    await cmd('ACK ' + max, 'ACKED');
+    say('Received ' + got + ' rows...');
+  }
+  say('Done. ' + got + ' new rows from ' + name + '.');
+  render();
+}
+
+function describe(r) {
+  switch (r.type) {
+    case 1: return 'Cloth roller moved ' + Math.round(r.v2 * 360 / COUNTS_PER_REV) + '°';
+    case 2: return r.v1 + ' picks counted, ' + r.v2 + ' hits ignored in that minute';
+    case 4: return 'Pattern learned: ' + r.v1 + ' beat(s) per pick, ' + r.v2 + ' ms';
+    case 9: return 'Test row';
+    default: return 'Type ' + r.type + ' (' + r.v1 + ', ' + r.v2 + ')';
+  }
+}
+function when(r) {
+  if (r.epoch) return new Date(r.epoch * 1000).toLocaleString() + (r.est ? ' ~' : '');
+  return 'boot ' + r.boot + ', +' + r.up + ' s';
+}
+
+function render() {
+  const rows = Object.values(db).sort((a, b) => b.seq - a.seq);
+  let picks = 0, rej = 0, deg = 0;
+  for (const r of rows) {
+    if (r.type === 2) { picks += r.v1; rej += r.v2; }
+    if (r.type === 1) deg += Math.abs(r.v2) * 360 / COUNTS_PER_REV;
+  }
+  $('nPicks').textContent = picks;
+  $('nRej').textContent = rej;
+  $('nDeg').textContent = Math.round(deg);
+  $('nRows').textContent = rows.length;
+  $('empty').style.display = rows.length ? 'none' : 'block';
+  $('rows').innerHTML = rows.slice(0, 300).map(r =>
+    '<tr><td class="t">' + when(r) + '</td><td>' + describe(r) + '</td><td class="t">#' + r.seq + '</td></tr>').join('');
+}
+
+async function run() {
+  if (!navigator.bluetooth) { say('This browser has no Web Bluetooth. Open this page in Chrome.', true); return; }
+  if (busy) return;
+  busy = true;
+  try {
+    say('Choose your loom in the list...');
+    const name = await connect();
+    $('again').disabled = false;
+    $('again').onclick = async () => { if (busy) return; busy = true; try { await sync(name); } catch (e) { say(e.message, true); } busy = false; };
+    await sync(name);
+  } catch (e) { say(e.message || 'Could not connect.', true); }
+  busy = false;
+}
+
+$('go').onclick = run;
+$('clear').onclick = () => { if (confirm('Clear the log saved in this browser? The loom keeps its own copy for 24 hours after syncing.')) { db = {}; save(); render(); } };
+$('csv').onclick = () => {
+  const rows = Object.values(db).sort((a, b) => a.seq - b.seq);
+  const out = ['seq,time,boot,uptime_s,type,description,v1,v2'].concat(rows.map(r =>
+    [r.seq, '"' + when(r) + '"', r.boot, r.up, r.type, '"' + describe(r) + '"', r.v1, r.v2].join(',')));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([out.join('\n')], { type: 'text/csv' }));
+  a.download = 'loom-log.csv';
+  a.click();
+};
+render();
+</script>
+</body>
+</html>
